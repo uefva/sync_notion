@@ -68,7 +68,7 @@ NOTION_VERSION = "2022-06-28"
 
 # 本地镜像清单，用于增量同步和过期文件归档
 MANIFEST_NAME = ".sync_manifest.json"
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 
 # ============================================================
 # Notion API 封装
@@ -329,7 +329,10 @@ def download_image(url, output_dir, page_id, block_id):
     if not ext or ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp"):
         ext = ".png"  # 默认
 
-    safe_name = f"{page_id[:8]}_{block_id[:8]}{ext}"
+    # 用完整的 block_id 生成文件名：Notion 的 block_id 全局唯一。
+    # 不能只截前 8 位——同一批创建的 block 会共用前缀（常常与所在页面的 id 前缀相同），
+    # 那样一页里的多张图片会被写成同一个文件名，后面的图片都复用成第一张。
+    safe_name = f"{block_id}{ext}"
     filepath = images_dir / safe_name
 
     # 已下载过则跳过
@@ -419,6 +422,9 @@ def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
         text = rich_text_to_md(b_data.get("rich_text", []))
         if text.strip():
             md.append(f"{indent_str}{text}\n")
+        else:
+            # Notion 中单独的空段落用来分隔上下段落，保留成一个空行
+            md.append("\n")
 
     elif block_type == "heading_1":
         text = rich_text_to_md(b_data.get("rich_text", []))
@@ -592,9 +598,11 @@ def load_sync_manifest(output_dir):
         return {}
 
     if isinstance(data, dict) and isinstance(data.get("items"), dict):
+        if data.get("version") != MANIFEST_VERSION:
+            print("  ℹ️ 同步清单版本已更新，本次执行一次完整重新同步")
+            return {}
         return data["items"]
-    if isinstance(data, dict):
-        return data
+    # 旧版清单（没有版本号/包装结构）同样视为过期，触发一次完整同步
     return {}
 
 
