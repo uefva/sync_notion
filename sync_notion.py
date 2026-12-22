@@ -304,6 +304,34 @@ def get_block_children(block_id, cursor=None):
     return blocks
 
 
+SYNCED_BLOCK_LOCK = threading.Lock()
+SYNCED_BLOCK_CHILDREN = {}
+
+
+def get_synced_block_children(block):
+    """获取同步块的内容。
+
+    Notion API 对同步块引用（synced_from 不为空）调用 children 接口会返回空列表，
+    内容只能从原始同步块上取；同一个原始块在多处被引用时复用缓存。
+    """
+    synced_data = block.get("synced_block") or {}
+    synced_from = synced_data.get("synced_from") or {}
+    source_id = synced_from.get("block_id") or block["id"]
+
+    with SYNCED_BLOCK_LOCK:
+        if source_id in SYNCED_BLOCK_CHILDREN:
+            return SYNCED_BLOCK_CHILDREN[source_id]
+
+    children = get_block_children(source_id)
+    if not children and source_id != block["id"]:
+        # 兼容接口行为变化：若引用块自己能拿到内容就直接用
+        children = get_block_children(block["id"])
+
+    with SYNCED_BLOCK_LOCK:
+        SYNCED_BLOCK_CHILDREN[source_id] = children
+    return children
+
+
 # ============================================================
 # 图片下载
 # ============================================================
@@ -365,33 +393,173 @@ def download_image(url, output_dir, page_id, block_id):
 # Notion 区块 → Markdown 转换
 # ============================================================
 
+# 强调样式：外层 → 内层，嵌套时按这个顺序打开、反序关闭
+EMPHASIS_STYLES = ("strikethrough", "bold", "italic")
+EMPHASIS_MARKERS = {"strikethrough": "~~", "bold": "**", "italic": "*"}
+
+
+def is_md_punctuation_or_space(ch):
+    """CommonMark 意义上的标点/空白：强调标记紧贴这类字符时容易失效，需要特殊处理。"""
+    if not ch or ch.isspace():
+        return True
+    category = unicodedata.category(ch)
+    return category.startswith("P") or category.startswith("S")
+
+
+def escape_md_inline_text(text):
+    """转义普通文本里的 Markdown 特殊字符。"""
+    return text.replace("*", "\\*").replace("_", "\\_")
+
+
+def emphasis_intervals(cells):
+    """把逐字符的样式标记合并成连续的样式区间，并把首尾的空白/标点移出强调范围。
+
+    Notion 里同一段强调经常被拆成多个 rich_text 片段（例如加粗中间夹一段斜体），
+    逐片段包 ** / * 会产生 **a*****b*** 这类连在一起的分隔符，Markdown 会渲染错乱。
+    这里按字符合并：每种样式只输出一对标记，嵌套关系由栈维护。
+    """
+    text = "".join(ch for ch, _ in cells)
+    result = {}
+    for style in EMPHASIS_STYLES:
+        spans = []
+        start = None
+        for idx, (_, styles) in enumerate(cells):
+            active = style in styles
+            if active and start is None:
+                start = idx
+            elif not active and start is not None:
+                spans.append((start, idx))
+                start = None
+        if start is not None:
+            spans.append((start, len(cells)))
+
+        cleaned = []
+        text_len = len(text)
+        for span_start, span_end in spans:
+            # 强调标记紧跟空白时（如 ** abc **）CommonMark 不会识别为强调，首尾空白总是移到标记外
+            while span_start < span_end and text[span_start].isspace():
+                span_start += 1
+            while span_end > span_start and text[span_end - 1].isspace():
+                span_end -= 1
+            # 标记前紧贴标点、后面紧跟普通文字时（如 **abc，**def）CommonMark 判为不闭合，
+            # 这种情况才需要把首/尾标点移到标记外侧；正常句尾标点（如 **abc，**）保持原样
+            while (
+                span_start < span_end
+                and is_md_punctuation_or_space(text[span_start])
+                and span_start > 0
+                and not is_md_punctuation_or_space(text[span_start - 1])
+            ):
+                span_start += 1
+            while (
+                span_end > span_start
+                and is_md_punctuation_or_space(text[span_end - 1])
+                and span_end < text_len
+                and not is_md_punctuation_or_space(text[span_end])
+            ):
+                span_end -= 1
+            if span_start < span_end:
+                cleaned.append((span_start, span_end))
+        result[style] = cleaned
+    return result
+
+
+def render_styled_text(cells):
+    """逐字符渲染一段带强调样式的文本。cells: [(字符, 样式集合), ...]"""
+    if not cells:
+        return ""
+    count = len(cells)
+    intervals = emphasis_intervals(cells)
+    opens_at = {}
+    closes_at = {}
+    for style in EMPHASIS_STYLES:
+        for span_start, span_end in intervals[style]:
+            opens_at.setdefault(span_start, []).append(style)
+            closes_at.setdefault(span_end, []).append(style)
+
+    out = []
+    stack = []
+
+    for idx in range(count + 1):
+        closers = closes_at.get(idx, [])
+        if closers:
+            for style in reversed(list(stack)):
+                if style not in closers or style not in stack:
+                    continue
+                if stack[-1] == style:
+                    stack.pop()
+                    out.append(EMPHASIS_MARKERS[style])
+                    continue
+                # 交叉区间（如「加粗+斜体」之后只剩斜体）：先关闭压在它上面的样式，关闭它，再按原顺序重开
+                reopened = []
+                while stack and stack[-1] != style:
+                    reopened.append(stack.pop())
+                    out.append(EMPHASIS_MARKERS[reopened[-1]])
+                if stack and stack[-1] == style:
+                    stack.pop()
+                    out.append(EMPHASIS_MARKERS[style])
+                if reopened:
+                    # 关闭与重开的标记紧挨着会连成 **** 或 ~~~~，插入空 HTML 注释隔开
+                    out.append("<!-- -->")
+                for top in reversed(reopened):
+                    out.append(EMPHASIS_MARKERS[top])
+                    stack.append(top)
+        for style in opens_at.get(idx, []):
+            if style not in stack:
+                out.append(EMPHASIS_MARKERS[style])
+                stack.append(style)
+        if idx < count:
+            out.append(escape_md_inline_text(cells[idx][0]))
+
+    while stack:
+        out.append(EMPHASIS_MARKERS[stack.pop()])
+    return "".join(out)
+
+
 def rich_text_to_md(rich_text):
     """将 rich_text 数组转换为 Markdown 字符串"""
-    parts = []
+    if not rich_text:
+        return ""
+
+    # 链接（href）作为外层分组，组内再统一处理强调样式
+    groups = []
     for rt in rich_text:
         text = rt.get("plain_text", "")
-        annotations = rt.get("annotations", {})
-
-        # 转义 Markdown 特殊字符
-        if annotations.get("code"):
-            text = f"`{text}`"
+        if not text:
+            continue
+        href = rt.get("href") or ""
+        if groups and groups[-1][0] == href:
+            groups[-1][1].append((text, rt.get("annotations", {})))
         else:
-            text = text.replace("*", "\\*").replace("_", "\\_")
+            groups.append((href, [(text, rt.get("annotations", {}))]))
 
-        if annotations.get("bold"):
-            text = f"**{text}**"
-        if annotations.get("italic"):
-            text = f"*{text}*"
-        if annotations.get("strikethrough"):
-            text = f"~~{text}~~"
+    rendered_groups = []
+    for href, items in groups:
+        parts = []
+        styled_cells = []
 
-        href = rt.get("href")
+        def flush():
+            if styled_cells:
+                parts.append(render_styled_text(styled_cells))
+                styled_cells.clear()
+
+        for text, annotations in items:
+            if annotations.get("code"):
+                flush()
+                fence = "``" if "`" in text else "`"
+                pad = " " if text.startswith("`") or text.endswith("`") else ""
+                parts.append(f"{fence}{pad}{text}{pad}{fence}")
+                continue
+            styles = frozenset(style for style in EMPHASIS_STYLES if annotations.get(style))
+            for ch in text:
+                styled_cells.append((ch, styles))
+        flush()
+
+        rendered = "".join(parts)
         if href:
-            text = f"[{text}]({href})"
+            rendered = f"[{rendered}]({href})"
+        rendered_groups.append(rendered)
 
-        parts.append(text)
-
-    return "".join(parts)
+    return "".join(rendered_groups)
 
 
 def rich_text_to_plain_text(rich_text):
@@ -422,21 +590,13 @@ def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
         text = rich_text_to_md(b_data.get("rich_text", []))
         if text.strip():
             md.append(f"{indent_str}{text}\n")
-        else:
-            # Notion 中单独的空段落用来分隔上下段落，保留成一个空行
-            md.append("\n")
+        # 空段落不再单独输出：块与块之间统一由 join_markdown_blocks 补空行
 
-    elif block_type == "heading_1":
+    # Notion 官方只有 heading_1~3，但工作区里出现过 heading_4 等块，统一按级别输出，避免文字丢失
+    elif block_type in ("heading_1", "heading_2", "heading_3", "heading_4", "heading_5", "heading_6"):
+        level = int(block_type[-1])
         text = rich_text_to_md(b_data.get("rich_text", []))
-        md.append(f"\n{indent_str}# {text}\n")
-
-    elif block_type == "heading_2":
-        text = rich_text_to_md(b_data.get("rich_text", []))
-        md.append(f"\n{indent_str}## {text}\n")
-
-    elif block_type == "heading_3":
-        text = rich_text_to_md(b_data.get("rich_text", []))
-        md.append(f"\n{indent_str}### {text}\n")
+        md.append(f"\n{indent_str}{'#' * level} {text}\n")
 
     elif block_type == "bulleted_list_item":
         text = rich_text_to_md(b_data.get("rich_text", []))
@@ -459,12 +619,15 @@ def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
         md.append(f"{indent_str}</details>\n")
 
     elif block_type == "code":
-        text = rich_text_to_md(b_data.get("rich_text", []))
+        # 代码块不做强调/转义处理，直接拼接原始文本
+        text = "".join(rt.get("plain_text", "") for rt in b_data.get("rich_text", []))
         lang = b_data.get("language", "")
         md.append(f"{indent_str}```{lang}\n{text}\n```\n")
 
     elif block_type == "quote":
         text = rich_text_to_md(b_data.get("rich_text", []))
+        # 引用块内的换行（Shift+Enter）也要带上 ">"，否则后续行会掉出引用
+        text = text.replace("\n", f"\n{indent_str}> ")
         md.append(f"{indent_str}> {text}\n")
 
     elif block_type == "divider":
@@ -476,6 +639,7 @@ def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
         icon = b_data.get("icon")
         if icon and icon.get("type") == "emoji":
             emoji = icon["emoji"]
+        text = text.replace("\n", f"\n{indent_str}> ")
         md.append(f"{indent_str}> {emoji} {text}\n")
 
     elif block_type == "image":
@@ -510,6 +674,22 @@ def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
     elif block_type == "embed":
         url = b_data.get("url", "")
         md.append(f"{indent_str}[Embed: {url}]({url})\n")
+
+    elif block_type == "link_preview":
+        url = b_data.get("url", "")
+        if url:
+            md.append(f"{indent_str}[{url}]({url})\n")
+
+    elif block_type in ("file", "pdf", "video", "audio"):
+        media_url = None
+        if b_data.get("type") == "external":
+            media_url = (b_data.get("external") or {}).get("url")
+        elif b_data.get("type") == "file":
+            media_url = (b_data.get("file") or {}).get("url")
+        caption = rich_text_to_md(b_data.get("caption", []))
+        name = caption or b_data.get("name") or media_url
+        if media_url:
+            md.append(f"{indent_str}[{name}]({media_url})\n")
 
     elif block_type == "equation":
         expression = b_data.get("expression", "")
@@ -1104,12 +1284,39 @@ def render_table(block, indent=0):
     return "".join(md)
 
 
+MD_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+
+
+def join_markdown_blocks(chunks):
+    """拼接块级 Markdown：普通块之间空一行；连续列表项之间只换行。
+
+    Notion 里每个 paragraph/heading 都是独立 block，直接把各行首尾相连会让
+    Markdown 把相邻段落合并成一段，所以这里统一补齐块之间的空行。
+    """
+    parts = []
+    prev_is_list = False
+    for chunk in chunks:
+        core = (chunk or "").strip("\n")
+        if not core.strip():
+            continue
+        first_line = core.split("\n", 1)[0]
+        is_list = bool(MD_LIST_ITEM_RE.match(first_line))
+        if parts:
+            parts.append("\n" if (is_list and prev_is_list) else "\n\n")
+        parts.append(core)
+        prev_is_list = is_list
+    if not parts:
+        return ""
+    return "".join(parts) + "\n"
+
+
 def render_blocks(blocks, output_dir, page_id, current_dir, indent=0, visited=None, depth=0, old_items=None, planned=None, force_rewrite_ids=None, collected=None, child_parent_dir=None):
     """递归渲染一组 Notion blocks。"""
-    md = []
-    for block in blocks:
-        md.append(render_block(block, output_dir, page_id, current_dir, indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir))
-    return "".join(md)
+    chunks = [
+        render_block(block, output_dir, page_id, current_dir, indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
+        for block in blocks
+    ]
+    return join_markdown_blocks(chunks)
 
 
 def render_block(block, output_dir, page_id, current_dir, indent=0, visited=None, depth=0, old_items=None, planned=None, force_rewrite_ids=None, collected=None, child_parent_dir=None):
@@ -1152,14 +1359,42 @@ def render_block(block, output_dir, page_id, current_dir, indent=0, visited=None
             return f"{indent_str}- [Database: {title}]({link})\n"
         return f"{indent_str}- Database: {title}\n"
 
+    if block_type == "link_to_page":
+        # 页内链接（提及/别名）：指向其他 page 或 database
+        target_type = b_data.get("type") or "page_id"
+        target_id = b_data.get(target_type)
+        if not target_id:
+            return ""
+        target_entry = planned.get(target_id)
+        if target_entry and target_entry.get("file"):
+            title = target_entry.get("title") or target_id
+            link = relative_markdown_link(target_entry["file"], current_dir)
+            return f"{indent_str}- [{title}]({link})\n"
+        path = f"databases/{target_id}" if target_type == "database_id" else f"pages/{target_id}"
+        target_obj = notion_get(path)
+        if target_obj and not is_notion_trashed(target_obj):
+            title = get_database_title(target_obj) if target_type == "database_id" else get_page_title(target_obj)
+            link = target_obj.get("url") or f"https://www.notion.so/{target_id.replace('-', '')}"
+        else:
+            title = target_id
+            link = f"https://www.notion.so/{target_id.replace('-', '')}"
+        return f"{indent_str}- [{title}]({link})\n"
+
     if block_type == "table":
         return render_table(block, indent)
+
+    if block_type == "synced_block":
+        # 同步块（含引用）按原始块内容就地展开，与 Notion 中的显示位置一致
+        children = get_synced_block_children(block)
+        return render_blocks(children, output_dir, page_id, current_dir, indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
 
     if block_type == "toggle":
         text = rich_text_to_md(b_data.get("rich_text", []))
         children = get_block_children(block["id"]) if block.get("has_children") else []
         inner = render_blocks(children, output_dir, page_id, current_dir, indent + 1, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
-        return f"{indent_str}<details>\n{indent_str}<summary>{text}</summary>\n\n{inner}{indent_str}</details>\n\n"
+        if inner:
+            return f"{indent_str}<details>\n{indent_str}<summary>{text}</summary>\n\n{inner}{indent_str}</details>\n"
+        return f"{indent_str}<details>\n{indent_str}<summary>{text}</summary>\n{indent_str}</details>\n"
 
     md = block_to_md(block, indent=indent, output_dir=output_dir, page_id=page_id, current_dir=current_dir)
 
@@ -1242,12 +1477,12 @@ def sync_page(page_id, output_dir, visited=None, old_items=None, planned=None, f
     md_lines.append("---\n\n")
 
     # 大标题
-    md_lines.append(f"# {icon_text} {title}\n\n")
+    heading_line = f"{icon_text} {title}" if icon_text else title
+    md_lines.append(f"# {heading_line}\n\n")
 
     # 获取子 block 内容
     blocks = get_block_children(page_id)
     if blocks:
-        md_lines.append("\n")
         md_lines.append(render_blocks(blocks, output_dir, page_id, filepath.parent, visited=visited, depth=depth, old_items=old_items, planned=planned, force_rewrite_ids=force_rewrite_ids, collected=result, child_parent_dir=child_dir))
 
     # 写文件
@@ -1364,8 +1599,12 @@ def sync_database_row(row, db_title, db_dir, output_dir, visited=None, old_items
             formula_type = formula.get("type")
             value = str(formula.get(formula_type, ""))
 
-        if value:
-            md_lines.append(f"- **{prop_name}**: {value}\n")
+        display_name = str(prop_name).strip()
+        if value and display_name:
+            # 属性名首尾空白会让 **名称 ** 无法被 Markdown 识别为加粗，统一去掉
+            md_lines.append(f"- **{display_name}**: {value}\n")
+        elif value:
+            md_lines.append(f"- {value}\n")
 
     blocks = get_block_children(row_id)
     if blocks:
