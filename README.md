@@ -50,9 +50,9 @@ cp conf/config.example.json conf/config.json
 {
   "notion_token": "ntn_你的Token",
   "output_dir": "./notion_sync",
-  "request_delay": 0.1,
+  "request_delay": 0.34,
   "request_timeout": 30,
-  "max_workers": 4,
+  "max_workers": 2,
   "download_images": true,
   "image_download_retries": 2
 }
@@ -64,9 +64,9 @@ cp conf/config.example.json conf/config.json
 | --- | --- |
 | `notion_token` | Notion Integration Token |
 | `output_dir` | Markdown 输出目录 |
-| `request_delay` | 请求间隔，单位秒 |
+| `request_delay` | 请求间隔，单位秒（默认 0.34，约 3 次/秒，略低于 Notion 平均 3 次/秒的限制） |
 | `request_timeout` | 请求超时，单位秒 |
-| `max_workers` | 并发任务数量 |
+| `max_workers` | 并发任务数量（默认 2；并发只是让等待时间被其它线程利用，实际请求速率仍受 `request_delay` 约束） |
 | `download_images` | 是否下载图片到本地 |
 | `image_download_retries` | 图片下载失败后的重试次数 |
 
@@ -250,10 +250,15 @@ tail -f /home/software/notion_sync/sync.log
 
 ### 429: 触发限频
 
-Notion API 有请求频率限制。出现 429 时脚本会等待后重试。
+Notion API 平均限制约 3 次/秒（官方上限 3 req/s）。脚本的限频处理：
 
-可以降低并发：
+- **全局节流**：所有线程共享同一个请求时间槽，平均速率不超过 `1 / request_delay`
+- **全局冷却**：任一请求收到 429 后，所有线程一起暂停到 `Retry-After` 指定时间（没有该头时按 3s 起指数退避），避免其它线程继续撞限频
+- **自适应放慢**：每次 429 后自动把有效请求间隔放大 1.5 倍（最多 5s），连续成功 50 次后逐步恢复
+- **减少请求**：search / query 结果里的页面对象直接复用，不再为同一页面重复 `GET pages/{id}`；未修改页面通过快照判断，不再额外请求
+
+如果需要手动更保守：
 
 ```bash
-python sync_notion.py --workers 2 --delay 0.2
+python sync_notion.py --workers 2 --delay 0.5
 ```

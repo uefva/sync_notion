@@ -49,13 +49,13 @@ NOTION_TOKEN = ""
 OUTPUT_DIR = "./notion_sync"
 
 # 请求间隔（秒），避免触发 Notion API 限频
-REQUEST_DELAY = 0.1
+REQUEST_DELAY = 0.34
 
 # 请求超时（秒），避免网络异常时一直卡住
 REQUEST_TIMEOUT = 30
 
-# 并发数量。Notion 接口有限频，太高会触发更多 429 重试
-MAX_WORKERS = 4
+# 并发数量。Notion 接口有限频（平均约 3 次/秒），太高会触发更多 429 重试
+MAX_WORKERS = 2
 
 # 是否将图片下载到本地（否则只保留外链）
 DOWNLOAD_IMAGES = True
@@ -84,11 +84,23 @@ BASE = "https://api.notion.com/v1"
 
 RATE_LOCK = threading.Lock()
 LAST_REQUEST_AT = 0.0
+# 全局限频冷却：任一请求收到 429 后，所有线程一起暂停到该时间点，避免其余线程继续撞限频
+RATE_LIMIT_UNTIL = 0.0
+RATE_LIMIT_COUNT = 0
+# 自适应请求间隔：收到 429 后适当放慢，连续成功后逐步恢复到 REQUEST_DELAY
+EFFECTIVE_DELAY = None
+SUCCESS_STREAK = 0
+ADAPTIVE_MAX_DELAY = 5.0
+ADAPTIVE_RECOVER_AFTER = 50
 VISITED_LOCK = threading.Lock()
 PATH_LOCK = threading.Lock()
 RESERVED_PATHS = set()
 REMOTE_OBJECT_LOCK = threading.Lock()
 REMOTE_OBJECT_AVAILABLE = {}
+# 本次运行已从 search / query / 详情接口拿到的对象快照（id -> 对象），
+# 用于避免对同一页面重复发 GET pages/{id} / databases/{id}，大幅减少请求数
+OBJECT_SNAPSHOT_LOCK = threading.Lock()
+OBJECT_SNAPSHOT = {}
 
 LAYOUT_CONTAINER_BLOCKS = {
     "column_list",
@@ -156,18 +168,82 @@ def load_config(config_file=CONFIG_FILE):
         return {}
 
 
-def wait_for_rate_slot():
-    """控制请求发起间隔，避免并发时瞬间打满 Notion API。"""
-    global LAST_REQUEST_AT
-    if REQUEST_DELAY <= 0:
-        return
+def current_request_delay():
+    """当前生效的请求间隔：自适应放慢后的值，不低于配置的 REQUEST_DELAY。"""
+    base = max(float(REQUEST_DELAY or 0), 0.0)
+    if EFFECTIVE_DELAY is None:
+        return base
+    return max(base, EFFECTIVE_DELAY)
 
+
+def wait_for_rate_slot():
+    """控制请求发起间隔 + 全局限频冷却。
+
+    - 请求间隔：所有线程共享 LAST_REQUEST_AT，保证平均速率不超过 1/当前延迟。
+    - 全局冷却：任一请求收到 429 后，RATE_LIMIT_UNTIL 会被推后，
+      其它线程也一起等待到冷却结束，而不是各自继续撞限频。
+    """
+    global LAST_REQUEST_AT
+    while True:
+        with RATE_LOCK:
+            now = time.monotonic()
+            cooldown = RATE_LIMIT_UNTIL - now
+            delay = current_request_delay()
+            if cooldown > 0:
+                wait_time = cooldown
+            elif delay > 0:
+                wait_time = LAST_REQUEST_AT + delay - now
+            else:
+                wait_time = 0
+            if wait_time <= 0:
+                LAST_REQUEST_AT = now
+                return
+        # 在锁外睡眠，期间其它线程仍可更新冷却时间；分段醒来重新计算
+        time.sleep(min(wait_time, 1.0))
+
+
+def apply_rate_limit(retry_after_header=None):
+    """收到 429 后设置全局冷却时间并自适应放慢请求间隔，返回本次需要等待的秒数。
+
+    优先使用 Notion 返回的 Retry-After；缺失时按连续限频次数指数退避。
+    """
+    global RATE_LIMIT_UNTIL, RATE_LIMIT_COUNT, EFFECTIVE_DELAY, SUCCESS_STREAK
+    retry = None
+    if retry_after_header:
+        try:
+            retry = float(str(retry_after_header).strip())
+        except (TypeError, ValueError):
+            retry = None
     with RATE_LOCK:
-        now = time.monotonic()
-        wait_time = LAST_REQUEST_AT + REQUEST_DELAY - now
-        if wait_time > 0:
-            time.sleep(wait_time)
-        LAST_REQUEST_AT = time.monotonic()
+        if retry is None or retry <= 0:
+            retry = min(3.0 * (1.5 ** min(RATE_LIMIT_COUNT, 5)), 60.0)
+        retry = min(retry, 120.0)
+        RATE_LIMIT_COUNT += 1
+        SUCCESS_STREAK = 0
+        # 自适应放慢：按配置间隔的 1.5 倍递增，最多 ADAPTIVE_MAX_DELAY
+        base = max(float(REQUEST_DELAY or 0), 0.0)
+        current = current_request_delay()
+        if base > 0:
+            EFFECTIVE_DELAY = min(max(current * 1.5, base * 1.5), ADAPTIVE_MAX_DELAY)
+        # 留 0.5s 余量，避免刚好在窗口边界上再次撞限频
+        target = time.monotonic() + retry + 0.5
+        if target > RATE_LIMIT_UNTIL:
+            RATE_LIMIT_UNTIL = target
+    return retry
+
+
+def note_request_success():
+    """连续成功后逐步恢复到配置的请求间隔。"""
+    global RATE_LIMIT_COUNT, EFFECTIVE_DELAY, SUCCESS_STREAK
+    with RATE_LOCK:
+        SUCCESS_STREAK += 1
+        if EFFECTIVE_DELAY is None:
+            return
+        if SUCCESS_STREAK >= ADAPTIVE_RECOVER_AFTER:
+            SUCCESS_STREAK = 0
+            RATE_LIMIT_COUNT = max(0, RATE_LIMIT_COUNT - 1)
+            base = max(float(REQUEST_DELAY or 0), 0.0)
+            EFFECTIVE_DELAY = None if EFFECTIVE_DELAY <= base * 1.05 else max(base, EFFECTIVE_DELAY / 1.25)
 
 
 def error_detail(resp):
@@ -184,62 +260,90 @@ def is_notion_trashed(obj):
     return bool(obj.get("archived") or obj.get("in_trash"))
 
 
+def remember_object(obj):
+    """缓存本次运行已获取到的页面/数据库对象，避免后续重复请求详情接口。"""
+    if not isinstance(obj, dict):
+        return
+    obj_id = obj.get("id")
+    if not obj_id:
+        return
+    with OBJECT_SNAPSHOT_LOCK:
+        OBJECT_SNAPSHOT[obj_id] = obj
+
+
+def cached_object(obj_id):
+    with OBJECT_SNAPSHOT_LOCK:
+        return OBJECT_SNAPSHOT.get(obj_id)
+
+
+# 单次请求最多尝试次数（含首次请求）
+MAX_REQUEST_RETRIES = 10
+
+
+def notion_request(method, path, params=None, body=None):
+    """统一的 Notion API 请求：全局节流 + 429 全局冷却重试 + 网络/5xx 退避重试。"""
+    url = f"{BASE}/{path}"
+    attempt = 0
+    while True:
+        attempt += 1
+        wait_for_rate_slot()
+        try:
+            if method == "GET":
+                resp = requests.get(url, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
+            else:
+                resp = requests.post(url, headers=HEADERS, json=body or {}, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as e:
+            if attempt >= MAX_REQUEST_RETRIES:
+                print(f"  ⚠️ 请求失败: {url} ({e})")
+                return None
+            backoff = min(2 ** (attempt - 1), 30)
+            print(f"  ⚠️ 请求失败，{backoff}s 后重试 ({attempt}/{MAX_REQUEST_RETRIES}): {url} ({type(e).__name__})")
+            time.sleep(backoff)
+            continue
+
+        if resp.status_code == 429:
+            retry = apply_rate_limit(resp.headers.get("Retry-After"))
+            if attempt >= MAX_REQUEST_RETRIES:
+                print(f"  ⚠️ 持续触发限频，放弃本次请求: {url}")
+                return None
+            print(f"  ⏳ 触发限频，全局等待 {retry:.0f}s ...")
+            # 冷却时间已写入 RATE_LIMIT_UNTIL，下一轮循环开头统一等待
+            continue
+
+        if resp.status_code == 401:
+            print("❌ Token 无效或没有权限。检查你的 Integration Token。")
+            print("   注意：你需要把 Integration 分享到你的工作区顶级页面。")
+            print("   参考第二步：页面 ··· → Add connections → 选你的 Integration")
+            sys.exit(1)
+        if resp.status_code == 404:
+            # 可能是页面被删除或无权访问
+            print(f"  ⚠️ 404: {url} （跳过）")
+            return None
+        if resp.status_code in (400, 403):
+            print(f"  ⚠️ {resp.status_code}: {url} （跳过: {error_detail(resp)}）")
+            return None
+        if 500 <= resp.status_code < 600:
+            if attempt >= MAX_REQUEST_RETRIES:
+                print(f"  ⚠️ {resp.status_code}: {url} （重试次数用尽，跳过）")
+                return None
+            backoff = min(2 * attempt, 20)
+            print(f"  ⚠️ {resp.status_code}: {url}，{backoff}s 后重试 ({attempt}/{MAX_REQUEST_RETRIES})")
+            time.sleep(backoff)
+            continue
+
+        resp.raise_for_status()
+        note_request_success()
+        return resp.json()
+
+
 def notion_get(path, params=None):
     """带限频的 GET 请求"""
-    url = f"{BASE}/{path}"
-    wait_for_rate_slot()
-    try:
-        resp = requests.get(url, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
-    except requests.RequestException as e:
-        print(f"  ⚠️ 请求失败: {url} ({e})")
-        return None
-    if resp.status_code == 429:
-        retry = int(resp.headers.get("Retry-After", 3))
-        print(f"  ⏳ 触发限频，等待 {retry}s ...")
-        time.sleep(retry)
-        return notion_get(path, params)
-    if resp.status_code == 401:
-        print("❌ Token 无效或没有权限。检查你的 Integration Token。")
-        print("   注意：你需要把 Integration 分享到你的工作区顶级页面。")
-        print("   参考第二步：页面 ··· → Add connections → 选你的 Integration")
-        sys.exit(1)
-    if resp.status_code == 404:
-        # 可能是页面被删除或无权访问
-        print(f"  ⚠️ 404: {url} （跳过）")
-        return None
-    if resp.status_code in (400, 403):
-        print(f"  ⚠️ {resp.status_code}: {url} （跳过: {error_detail(resp)}）")
-        return None
-    resp.raise_for_status()
-    return resp.json()
+    return notion_request("GET", path, params=params)
 
 
 def notion_post(path, body=None):
-    url = f"{BASE}/{path}"
-    wait_for_rate_slot()
-    try:
-        resp = requests.post(url, headers=HEADERS, json=body or {}, timeout=REQUEST_TIMEOUT)
-    except requests.RequestException as e:
-        print(f"  ⚠️ 请求失败: {url} ({e})")
-        return None
-    if resp.status_code == 429:
-        retry = int(resp.headers.get("Retry-After", 3))
-        print(f"  ⏳ 触发限频，等待 {retry}s ...")
-        time.sleep(retry)
-        return notion_post(path, body)
-    if resp.status_code == 401:
-        print("❌ Token 无效或没有权限。检查你的 Integration Token。")
-        print("   注意：你需要把 Integration 分享到你的工作区顶级页面。")
-        print("   参考第二步：页面 ··· → Add connections → 选你的 Integration")
-        sys.exit(1)
-    if resp.status_code == 404:
-        print(f"  ⚠️ 404: {url} （跳过）")
-        return None
-    if resp.status_code in (400, 403):
-        print(f"  ⚠️ {resp.status_code}: {url} （跳过: {error_detail(resp)}）")
-        return None
-    resp.raise_for_status()
-    return resp.json()
+    """带限频的 POST 请求"""
+    return notion_request("POST", path, body=body)
 
 
 # ============================================================
@@ -271,6 +375,8 @@ def get_all_pages(cursor=None):
             break
 
         results = data.get("results", [])
+        for item in results:
+            remember_object(item)
         pages.extend(results)
         has_more = data.get("has_more", False)
         start_cursor = data.get("next_cursor")
@@ -816,8 +922,16 @@ def remote_object_available(entry):
         if cache_key in REMOTE_OBJECT_AVAILABLE:
             return REMOTE_OBJECT_AVAILABLE[cache_key]
 
-    path = f"databases/{obj_id}" if obj_type == "database" else f"pages/{obj_id}"
-    obj = notion_get(path)
+    # 本次运行里已经通过 search / query / 详情拿到的对象直接判断，不用再发请求
+    obj = cached_object(obj_id)
+    if not obj:
+        path = f"databases/{obj_id}" if obj_type == "database" else f"pages/{obj_id}"
+        obj = notion_get(path)
+        if obj:
+            remember_object(obj)
+        else:
+            # 请求失败（网络/限频等）不能缓存成“不可用”，否则该页会被当成已删除归档到 _stale
+            return False
     available = bool(obj and not is_notion_trashed(obj))
 
     with REMOTE_OBJECT_LOCK:
@@ -1436,8 +1550,10 @@ def sync_page(page_id, output_dir, visited=None, old_items=None, planned=None, f
         print(f"{'  ' * depth}⏭️  {entry['title']}（未修改）")
         return {page_id: entry}
 
-    # 获取页面信息
-    page = notion_get(f"pages/{page_id}")
+    # 获取页面信息：search 结果里已经带有完整的 page 对象（properties/icon/url 等），直接复用，省一次请求
+    page = cached_object(page_id)
+    if not page:
+        page = notion_get(f"pages/{page_id}")
     if not page:
         return result
     if is_notion_trashed(page):
@@ -1710,6 +1826,8 @@ def sync_database(db_id, output_dir, visited=None, old_items=None, planned=None,
 
         rows = data.get("results", [])
         if rows:
+            for row in rows:
+                remember_object(row)
             workers = max(1, min(MAX_WORKERS, len(rows)))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
