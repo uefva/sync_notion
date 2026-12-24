@@ -8,6 +8,7 @@
 
 - 同步 Notion 页面为 Markdown 文件
 - 支持导出子页面、嵌套块、Toggle、表格、代码块、引用、待办、图片等常见内容
+- 与 Notion 保持一致的块结构：每个 Notion block 对应一个 Markdown 块，Notion 中的空段落（独立空 block）也会保留，输出为 `&nbsp;` 占位（渲染为空的 `<p>&nbsp;</p>`），位置和数量与 Notion 一致
 - 支持图片下载到本地 `images/` 目录
 - 使用 `.sync_manifest.json` 做镜像式增量同步，未变化页面会复用本地 Markdown
 - 每次运行都会刷新 `index.md` 为最新镜像索引

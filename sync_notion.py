@@ -68,7 +68,7 @@ NOTION_VERSION = "2022-06-28"
 
 # 本地镜像清单，用于增量同步和过期文件归档
 MANIFEST_NAME = ".sync_manifest.json"
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 3
 
 # ============================================================
 # Notion API 封装
@@ -111,6 +111,10 @@ LAYOUT_CONTAINER_BLOCKS = {
     "template",
     "link_preview",
 }
+
+# Notion 空段落的 Markdown 占位：Markdown 会把连续空行合并，无法表示独立的空段落，
+# 用 &nbsp; 渲染出一个空的 <p>&nbsp;</p>，与 Notion 中空段落的位置和数量一致。
+EMPTY_PARAGRAPH_MD = "&nbsp;"
 
 CJK_PUNCTUATION_TRANSLATION = str.maketrans({
     "。": ".",
@@ -685,18 +689,29 @@ def notion_color_to_md(color):
     return ""
 
 
+def indent_to_str(indent):
+    """缩进既支持整数（层级，每级 2 空格）也支持字符串（列表项下按标记宽度缩进）。"""
+    if isinstance(indent, str):
+        return indent
+    return "  " * int(indent or 0)
+
+
 def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
     """将单个 Notion block 转换为 Markdown 行"""
     block_type = block.get("type", "unsupported")
     b_data = block.get(block_type, {})
-    indent_str = "  " * indent
+    indent_str = indent_to_str(indent)
     md = []
 
     if block_type == "paragraph":
         text = rich_text_to_md(b_data.get("rich_text", []))
         if text.strip():
             md.append(f"{indent_str}{text}\n")
-        # 空段落不再单独输出：块与块之间统一由 join_markdown_blocks 补空行
+        else:
+            # Notion 中的空段落（独立空 block）也要原样保留。
+            # Markdown 里连续空行会被合并，无法表达"空段落"，用 &nbsp; 占位：
+            # 渲染结果是一个空的 <p>&nbsp;</p>，与 Notion 的空段落视觉一致。
+            md.append(f"{indent_str}{EMPTY_PARAGRAPH_MD}\n")
 
     # Notion 官方只有 heading_1~3，但工作区里出现过 heading_4 等块，统一按级别输出，避免文字丢失
     elif block_type in ("heading_1", "heading_2", "heading_3", "heading_4", "heading_5", "heading_6"):
@@ -725,10 +740,13 @@ def block_to_md(block, indent=0, output_dir=None, page_id="", current_dir=None):
         md.append(f"{indent_str}</details>\n")
 
     elif block_type == "code":
-        # 代码块不做强调/转义处理，直接拼接原始文本
+        # 代码块不做强调/转义处理，直接拼接原始文本；内容每一行都带缩进（嵌套在列表项里时必需）
         text = "".join(rt.get("plain_text", "") for rt in b_data.get("rich_text", []))
         lang = b_data.get("language", "")
-        md.append(f"{indent_str}```{lang}\n{text}\n```\n")
+        if indent_str:
+            # 列表项内的代码块：内容每一行（含首行）都要与围栏同缩进，否则会掉出列表项
+            text = indent_str + text.replace("\n", f"\n{indent_str}")
+        md.append(f"{indent_str}```{lang}\n{text}\n{indent_str}```\n")
 
     elif block_type == "quote":
         text = rich_text_to_md(b_data.get("rich_text", []))
@@ -1377,7 +1395,7 @@ def escape_table_cell(text):
 
 def render_table(block, indent=0):
     """渲染 Notion table block。"""
-    indent_str = "  " * indent
+    indent_str = indent_to_str(indent)
     table_rows = get_block_children(block["id"])
     if not table_rows:
         return "\n"
@@ -1399,6 +1417,9 @@ def render_table(block, indent=0):
 
 
 MD_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+
+
+LIST_ITEM_BLOCK_TYPES = ("bulleted_list_item", "numbered_list_item", "to_do")
 
 
 def join_markdown_blocks(chunks):
@@ -1424,12 +1445,42 @@ def join_markdown_blocks(chunks):
     return "".join(parts) + "\n"
 
 
+def child_indent_for_block(block_type, indent, marker_width):
+    """计算一个 block 的各级子块应使用的缩进。
+
+    - 列表项（bulleted/numbered/to_do）：子块缩进 = 父缩进 + 标记宽度（`1. ` = 3，`- ` = 2），
+      这样 Markdown 才能把子块识别为该列表项的内容（CommonMark 要求子块缩进不小于标记宽度）。
+    - Layout 容器（分栏/同步块等）：不增加缩进，内容平铺。
+    - 其它块：子块比父块多缩进一级（2 空格）。
+    indent 可以是整数（层级）或字符串（已经是精确的空格前缀）。
+    """
+    if block_type in LIST_ITEM_BLOCK_TYPES:
+        current = indent_to_str(indent)
+        width = marker_width if marker_width else 3
+        return current + " " * width
+    if isinstance(indent, str):
+        if block_type in LAYOUT_CONTAINER_BLOCKS:
+            return indent
+        return indent + "  "
+    if block_type in LAYOUT_CONTAINER_BLOCKS:
+        return indent
+    return indent + 1
+
+
+def item_marker_width(block_type):
+    """列表项的 Markdown 标记宽度：`1. ` = 3，`- ` = 2。"""
+    if block_type == "numbered_list_item":
+        return 3
+    return 2
+
+
 def render_blocks(blocks, output_dir, page_id, current_dir, indent=0, visited=None, depth=0, old_items=None, planned=None, force_rewrite_ids=None, collected=None, child_parent_dir=None):
     """递归渲染一组 Notion blocks。"""
     chunks = [
         render_block(block, output_dir, page_id, current_dir, indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
         for block in blocks
     ]
+    chunks = merge_list_continuations(chunks)
     return join_markdown_blocks(chunks)
 
 
@@ -1437,7 +1488,7 @@ def render_block(block, output_dir, page_id, current_dir, indent=0, visited=None
     """递归渲染单个 Notion block。"""
     block_type = block.get("type")
     b_data = block.get(block_type, {})
-    indent_str = "  " * indent
+    indent_str = indent_to_str(indent)
     child_parent_dir = child_parent_dir or current_dir
     planned = planned if planned is not None else {}
     force_rewrite_ids = force_rewrite_ids or set()
@@ -1505,7 +1556,8 @@ def render_block(block, output_dir, page_id, current_dir, indent=0, visited=None
     if block_type == "toggle":
         text = rich_text_to_md(b_data.get("rich_text", []))
         children = get_block_children(block["id"]) if block.get("has_children") else []
-        inner = render_blocks(children, output_dir, page_id, current_dir, indent + 1, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
+        toggle_child_indent = indent_to_str(indent) + "  "
+        inner = render_blocks(children, output_dir, page_id, current_dir, toggle_child_indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
         if inner:
             return f"{indent_str}<details>\n{indent_str}<summary>{text}</summary>\n\n{inner}{indent_str}</details>\n"
         return f"{indent_str}<details>\n{indent_str}<summary>{text}</summary>\n{indent_str}</details>\n"
@@ -1514,10 +1566,62 @@ def render_block(block, output_dir, page_id, current_dir, indent=0, visited=None
 
     if block.get("has_children"):
         children = get_block_children(block["id"])
-        child_indent = indent if block_type in LAYOUT_CONTAINER_BLOCKS else indent + 1
-        md += render_blocks(children, output_dir, page_id, current_dir, child_indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
+        child_indent = child_indent_for_block(block_type, indent, item_marker_width(block_type))
+        child_md = render_blocks(children, output_dir, page_id, current_dir, child_indent, visited, depth, old_items, planned, force_rewrite_ids, collected, child_parent_dir)
+        if block_type in LIST_ITEM_BLOCK_TYPES and child_md:
+            # 列表项带子块：与子块之间空一行，子块再按标记宽度缩进，渲染为嵌套在 <li> 内的块
+            md = md.rstrip("\n") + "\n\n" + child_md
+        else:
+            md += child_md
 
     return md
+
+
+def reindent_chunk(chunk, extra):
+    """给已渲染好的块级 Markdown 的每一行加缩进前缀（空行保持为空）。"""
+    if not chunk or not extra:
+        return chunk
+    lines = chunk.split("\n")
+    out = []
+    for ln in lines:
+        out.append(ln if not ln.strip() else extra + ln)
+    return "\n".join(out)
+
+
+def merge_list_continuations(chunks):
+    """把夹在连续列表项之间的图片等块收进前一个列表项，避免列表被打断重新编号。
+
+    Notion 里常见「编号项 → 图片 → 编号项 → 图片」的排布（图片是页面级 block，
+    不是列表项的子块），第一个编号项和第二个编号项在 Notion 里仍是同一个有序列表。
+    但 Markdown 里列表项之间夹一个顶层图片会让列表断开，第二个列表重新从 1 开始编号。
+    这里把位于两个连续列表项之间的非列表块缩进到前一个列表项的标记宽度，作为其内容保留在原位置，
+    渲染后编号保持连续、图片位置不变。
+    """
+    if not chunks:
+        return chunks
+    result = list(chunks)
+    for idx in range(1, len(result) - 1):
+        prev_chunk = result[idx - 1]
+        cur_chunk = result[idx]
+        next_chunk = result[idx + 1]
+        if not prev_chunk or not cur_chunk or not next_chunk:
+            continue
+        prev_line = prev_chunk.lstrip().split("\n", 1)[0]
+        next_line = next_chunk.lstrip().split("\n", 1)[0]
+        if not (MD_LIST_ITEM_RE.match(prev_line) and MD_LIST_ITEM_RE.match(next_line)):
+            continue
+        cur_line = cur_chunk.lstrip().split("\n", 1)[0]
+        if MD_LIST_ITEM_RE.match(cur_line):
+            continue
+        if cur_chunk.strip().startswith("#"):
+            continue
+        # 只处理「顶层的」非列表块；如果已经被缩进（属于上一项子块）就跳过
+        if cur_chunk.startswith(" ") or cur_chunk.startswith("\t"):
+            continue
+        m = MD_LIST_ITEM_RE.match(prev_chunk)
+        width = len(m.group(0)) if m else 3
+        result[idx] = reindent_chunk(cur_chunk, " " * width)
+    return result
 
 
 # ============================================================
